@@ -7,7 +7,7 @@
 //!  - Image to text models: [`blip`], ...
 //!  - Text to image models: [`stable_diffusion`] and [`wuerstchen`], ...
 //!  - Audio models: [`whisper`], [`encodec`], [`metavoice`], [`parler_tts`], ...
-//!  - Computer vision models: [`dinov2`], [`convmixer`], [`efficientnet`], ...
+//!  - Computer vision models: [`dinov2`], [`dinov3`], [`convmixer`], [`efficientnet`], ...
 //!  
 //! Some of the models also have quantized variants, e.g.  [`quantized_blip`], [`quantized_llama`] and  [`quantized_qwen2`].
 //!
@@ -34,6 +34,7 @@ pub mod deepseek2;
 pub mod depth_anything_v2;
 pub mod dinov2;
 pub mod dinov2reg4;
+pub mod dinov3;
 pub mod distilbert;
 pub mod efficientnet;
 pub mod efficientvit;
