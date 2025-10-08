@@ -70,6 +70,8 @@ pub mod mobileone;
 pub mod modernbert;
 pub mod moondream;
 pub mod mpt;
+pub mod navit;
+pub mod points_reader;
 pub mod nvembed_v2;
 pub mod olmo;
 pub mod olmo2;
