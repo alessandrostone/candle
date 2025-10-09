@@ -192,25 +192,42 @@ def convert_points_reader(input_path: Path, output_path: Path):
 def download_from_huggingface(model_id: str, output_path: Path):
     """Download POINTS-Reader from HuggingFace and convert."""
     try:
-        from huggingface_hub import hf_hub_download
+        from huggingface_hub import snapshot_download
     except ImportError:
         print("Error: huggingface_hub not installed")
         print("Install with: pip install huggingface-hub")
         return
 
     print(f"Downloading {model_id} from HuggingFace...")
-    print("Note: This is a large model (~14GB) and may take a while.")
+    print("Note: This is a large model and may take a while.")
 
-    # Download PyTorch checkpoint
-    pytorch_path = hf_hub_download(
+    # Download entire repository (to get all safetensors files)
+    local_dir = snapshot_download(
         repo_id=model_id,
-        filename="pytorch_model.bin",
+        allow_patterns=["*.safetensors", "*.bin", "config.json"],
     )
 
-    print(f"Downloaded to: {pytorch_path}")
+    print(f"Downloaded to: {local_dir}")
+
+    # Find the model file (prefer safetensors over bin)
+    from pathlib import Path
+    repo_path = Path(local_dir)
+
+    safetensors_files = list(repo_path.glob("*.safetensors"))
+    bin_files = list(repo_path.glob("*.bin"))
+
+    if safetensors_files:
+        model_file = safetensors_files[0]
+        print(f"Found SafeTensors file: {model_file}")
+    elif bin_files:
+        model_file = bin_files[0]
+        print(f"Found PyTorch bin file: {model_file}")
+    else:
+        print("Error: No model files found")
+        return
 
     # Convert to SafeTensors
-    convert_points_reader(Path(pytorch_path), output_path)
+    convert_points_reader(model_file, output_path)
 
 
 def main():

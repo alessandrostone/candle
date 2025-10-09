@@ -103,6 +103,7 @@ pub mod quantized_stable_lm;
 pub mod quantized_t5;
 pub mod qwen2;
 pub mod qwen2_moe;
+pub mod qwen2_vl;
 pub mod qwen3;
 pub mod qwen3_moe;
 pub mod recurrent_gemma;

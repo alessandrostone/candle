@@ -11,7 +11,7 @@ extern crate accelerate_src;
 
 use clap::Parser;
 
-use candle::{DType, Module};
+use candle::DType;
 use candle_nn::VarBuilder;
 use candle_transformers::models::points_reader;
 use std::path::PathBuf;
@@ -19,8 +19,9 @@ use std::path::PathBuf;
 #[derive(Parser)]
 struct Args {
     /// Path to the POINTS-Reader model weights (SafeTensors format)
+    /// Can be specified multiple times for sharded models
     #[arg(long)]
-    model: Option<PathBuf>,
+    model: Vec<PathBuf>,
 
     /// Path to the document image to process
     #[arg(long)]
@@ -52,29 +53,26 @@ fn get_prompt(mode: &str) -> &'static str {
 pub fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    // Check for model file
-    let model_file = match args.model {
-        None => {
-            eprintln!("\n⚠️  POINTS-Reader model requires manual setup.\n");
-            eprintln!("POINTS-Reader is a large vision-language model that needs:");
-            eprintln!("  1. NaViT vision encoder weights (~2.4GB)");
-            eprintln!("  2. Qwen2.5-3B language model weights (~12GB)");
-            eprintln!("  3. Vision-language fusion adapter weights\n");
-            eprintln!("Model download options:");
-            eprintln!("  - Official: https://github.com/TencentYoutuResearch/POINTS");
-            eprintln!("  - HuggingFace: https://huggingface.co/Tencent/POINTS-Reader\n");
-            eprintln!("After downloading, convert to SafeTensors using:");
-            eprintln!("  python scripts/convert_points_weights.py \\\n");
-            eprintln!("      --input <pytorch_checkpoint> \\\n");
-            eprintln!("      --output points_reader.safetensors\n");
-            eprintln!("Then run:");
-            eprintln!("  cargo run --example points_reader --release -- \\");
-            eprintln!("      --model points_reader.safetensors \\");
-            eprintln!("      --image document.png \\");
-            eprintln!("      --mode general\n");
-            anyhow::bail!("Model file required. Please download and convert weights first.");
-        }
-        Some(model) => model,
+    // Check for model files
+    let model_files = if args.model.is_empty() {
+        eprintln!("\n⚠️  POINTS-Reader model requires manual setup.\n");
+        eprintln!("POINTS-Reader is a large vision-language model that needs:");
+        eprintln!("  1. NaViT vision encoder weights (~2.4GB)");
+        eprintln!("  2. Qwen2.5-3B language model weights (~12GB)");
+        eprintln!("  3. Vision-language fusion adapter weights\n");
+        eprintln!("Download using huggingface-cli:");
+        eprintln!("  huggingface-cli download tencent/POINTS-Reader \\");
+        eprintln!("      --local-dir ./tencent-points-reader \\");
+        eprintln!("      --local-dir-use-symlinks False\n");
+        eprintln!("Then run:");
+        eprintln!("  cargo run --example points_reader --release -- \\");
+        eprintln!("      --model tencent-points-reader/model-00001-of-00002.safetensors \\");
+        eprintln!("      --model tencent-points-reader/model-00002-of-00002.safetensors \\");
+        eprintln!("      --image document.png \\");
+        eprintln!("      --mode general\n");
+        anyhow::bail!("Model files required. Please download weights first.");
+    } else {
+        args.model
     };
 
     let device = candle_examples::device(args.cpu)?;
@@ -84,9 +82,9 @@ pub fn main() -> anyhow::Result<()> {
         .to_device(&device)?;
     println!("Image loaded: {:?}", image.shape());
 
-    println!("Loading POINTS-Reader model...");
+    println!("Loading POINTS-Reader model from {} file(s)...", model_files.len());
     let vb = unsafe {
-        VarBuilder::from_mmaped_safetensors(&[model_file], DType::F32, &device)?
+        VarBuilder::from_mmaped_safetensors(&model_files, DType::F32, &device)?
     };
 
     let model = points_reader::points_reader(vb)?;
@@ -94,7 +92,7 @@ pub fn main() -> anyhow::Result<()> {
 
     // Get vision features
     println!("\nExtracting visual features...");
-    let vision_features = model.get_vision_prefix(&image.unsqueeze(0)?)?;
+    let vision_features = model.encode_image(&image.unsqueeze(0)?)?;
     println!("✓ Vision features extracted: {:?}", vision_features.shape());
 
     // Display prompt being used
