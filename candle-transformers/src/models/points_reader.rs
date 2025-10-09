@@ -5,10 +5,11 @@
 //! Architecture: Qwen2-VL Vision Encoder + Qwen2.5-2B Language Model
 //! Use case: Extract text from document images in Markdown/HTML format
 
-use candle::{Result, Tensor};
-use candle_nn::{Activation, VarBuilder};
+use candle::{IndexOp, Module, Result, Tensor};
+use candle_nn::{layer_norm, linear, Activation, LayerNorm, Linear, VarBuilder};
+use rand::Rng;
 
-use super::qwen2::{Config as Qwen2Config, Model as Qwen2};
+use super::qwen2::{Config as Qwen2Config, ModelForCausalLM as Qwen2};
 use super::qwen2_vl::{Qwen2VLVisionModel, VisionConfig};
 
 /// Configuration for POINTS-Reader model
@@ -17,6 +18,44 @@ pub struct Config {
     pub vision_config: VisionConfig,
     pub text_config: Qwen2Config,
     pub vision_projection_dim: usize,  // Project vision features to text space
+}
+
+/// Generation configuration for sampling strategies
+#[derive(Debug, Clone)]
+pub struct GenerationConfig {
+    pub max_new_tokens: usize,
+    pub temperature: f64,           // 0.7 recommended
+    pub top_p: f64,                 // 0.8 recommended (nucleus sampling)
+    pub top_k: usize,               // 20 recommended
+    pub repetition_penalty: f64,    // 1.05 recommended
+    pub do_sample: bool,            // true for sampling, false for greedy
+}
+
+impl Default for GenerationConfig {
+    fn default() -> Self {
+        Self {
+            max_new_tokens: 2048,
+            temperature: 0.7,
+            top_p: 0.8,
+            top_k: 20,
+            repetition_penalty: 1.05,
+            do_sample: true,
+        }
+    }
+}
+
+impl GenerationConfig {
+    /// Greedy decoding (no sampling)
+    pub fn greedy(max_new_tokens: usize) -> Self {
+        Self {
+            max_new_tokens,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            repetition_penalty: 1.0,
+            do_sample: false,
+        }
+    }
 }
 
 impl Config {
@@ -72,6 +111,82 @@ impl Config {
     }
 }
 
+/// Vision Projector: projects vision features to language model space
+/// Architecture: LayerNorm + Spatial Merge + MLP (1280 -> 5120 -> 2048)
+/// Takes [batch, 256, 1280], does 2x2 spatial merge to [batch, 64, 5120], projects to [batch, 64, 2048]
+pub struct VisionProjector {
+    ln_q: LayerNorm,
+    mlp_0: Linear,
+    mlp_2: Linear,
+    spatial_merge_size: usize,
+}
+
+impl VisionProjector {
+    pub fn new(input_dim: usize, intermediate_dim: usize, output_dim: usize, eps: f64, spatial_merge_size: usize, vb: VarBuilder) -> Result<Self> {
+        let ln_q = layer_norm(input_dim, eps, vb.pp("ln_q"))?;
+        let mlp_0 = linear(intermediate_dim, intermediate_dim, vb.pp("mlp").pp("0"))?;
+        let mlp_2 = linear(intermediate_dim, output_dim, vb.pp("mlp").pp("2"))?;
+
+        Ok(Self { ln_q, mlp_0, mlp_2, spatial_merge_size })
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        eprintln!("   [VisionProjector] Input: {:?}", x.shape());
+
+        // Layer norm on input [batch, num_tokens, input_dim]
+        let x = self.ln_q.forward(x)?;
+
+        // Spatial merge (similar to Qwen2VL Merger)
+        let (batch, num_tokens, hidden) = x.dims3()?;
+        let grid_size = (num_tokens as f64).sqrt() as usize;
+
+        eprintln!("   [VisionProjector] Grid: {}x{}={} tokens, merge_size={}", grid_size, grid_size, num_tokens, self.spatial_merge_size);
+
+        // Reshape to [batch, grid_h, grid_w, hidden]
+        let x = x.reshape((batch, grid_size, grid_size, hidden))?;
+
+        // Spatial merge 2x2
+        let new_grid = grid_size / self.spatial_merge_size;
+        let merged_hidden = hidden * self.spatial_merge_size * self.spatial_merge_size;
+
+        let mut all_merged = Vec::new();
+        for b in 0..batch {
+            let mut batch_patches = Vec::new();
+            for i in 0..new_grid {
+                for j in 0..new_grid {
+                    let h_start = i * self.spatial_merge_size;
+                    let w_start = j * self.spatial_merge_size;
+
+                    let region = x.i((
+                        b..b + 1,
+                        h_start..h_start + self.spatial_merge_size,
+                        w_start..w_start + self.spatial_merge_size,
+                        ..,
+                    ))?;
+
+                    let flattened = region.flatten_all()?.reshape((1, merged_hidden))?;
+                    batch_patches.push(flattened);
+                }
+            }
+            let batch_result = Tensor::cat(&batch_patches, 0)?;
+            all_merged.push(batch_result);
+        }
+
+        let x = Tensor::stack(&all_merged, 0)?;
+
+        eprintln!("   [VisionProjector] After spatial merge: {:?}", x.shape());
+
+        // MLP layers
+        let x = self.mlp_0.forward(&x)?;
+        let x = x.gelu_erf()?;
+        let result = self.mlp_2.forward(&x)?;
+
+        eprintln!("   [VisionProjector] Output: {:?}", result.shape());
+
+        Ok(result)
+    }
+}
+
 /// POINTS-Reader Model
 ///
 /// Note: This implementation provides the core vision-language architecture.
@@ -81,169 +196,455 @@ impl Config {
 /// 3. Decode generated token IDs to text
 pub struct POINTSReader {
     vision_encoder: Qwen2VLVisionModel,
+    vision_projector: VisionProjector,  // Projects 3584 -> 2048 to match LLM
     language_model: Qwen2,
     config: Config,
+    device: candle::Device,
+}
+
+/// Sampling utilities
+fn apply_repetition_penalty(logits: &Tensor, tokens: &[u32], penalty: f64) -> Result<Tensor> {
+    if (penalty - 1.0).abs() < 1e-6 {
+        return Ok(logits.clone());
+    }
+
+    // Convert to F32 for processing
+    let logits = logits.to_dtype(candle::DType::F32)?;
+    let mut logits = logits.to_vec1::<f32>()?;
+
+    // Apply penalty to tokens that have been generated
+    for &token_id in tokens {
+        let idx = token_id as usize;
+        if idx < logits.len() {
+            // If logit is positive, divide by penalty; if negative, multiply by penalty
+            if logits[idx] > 0.0 {
+                logits[idx] /= penalty as f32;
+            } else {
+                logits[idx] *= penalty as f32;
+            }
+        }
+    }
+
+    let len = logits.len();
+    Tensor::from_vec(logits, len, &candle::Device::Cpu)
+}
+
+fn sample_token(logits: &Tensor, config: &GenerationConfig, tokens: &[u32]) -> Result<u32> {
+    let logits = apply_repetition_penalty(logits, tokens, config.repetition_penalty)?;
+
+    if !config.do_sample {
+        // Greedy decoding
+        return logits.argmax(0)?.to_scalar::<u32>();
+    }
+
+    // Apply temperature
+    let logits = if config.temperature > 0.0 && (config.temperature - 1.0).abs() > 1e-6 {
+        (logits / config.temperature)?
+    } else {
+        logits
+    };
+
+    // Convert to probabilities
+    let probs = candle_nn::ops::softmax(&logits, 0)?;
+    let mut probs_vec = probs.to_vec1::<f32>()?;
+
+    // Apply top-k filtering
+    if config.top_k > 0 && config.top_k < probs_vec.len() {
+        let mut indices: Vec<usize> = (0..probs_vec.len()).collect();
+        indices.sort_by(|&i, &j| probs_vec[j].partial_cmp(&probs_vec[i]).unwrap());
+
+        for &idx in indices.iter().skip(config.top_k) {
+            probs_vec[idx] = 0.0;
+        }
+    }
+
+    // Apply top-p (nucleus) filtering
+    if config.top_p < 1.0 {
+        let mut indices: Vec<usize> = (0..probs_vec.len()).collect();
+        indices.sort_by(|&i, &j| probs_vec[j].partial_cmp(&probs_vec[i]).unwrap());
+
+        let mut cumsum = 0.0;
+        for &idx in &indices {
+            cumsum += probs_vec[idx];
+            if cumsum > config.top_p as f32 {
+                probs_vec[idx] = 0.0;
+            }
+        }
+    }
+
+    // Renormalize
+    let sum: f32 = probs_vec.iter().sum();
+    if sum > 0.0 {
+        for p in probs_vec.iter_mut() {
+            *p /= sum;
+        }
+    }
+
+    // Sample from the distribution
+    let mut rng = rand::rng();
+    let sample: f32 = rng.random();
+    let mut cumsum = 0.0;
+    for (idx, &p) in probs_vec.iter().enumerate() {
+        cumsum += p;
+        if sample < cumsum {
+            return Ok(idx as u32);
+        }
+    }
+
+    // Fallback to last token
+    Ok((probs_vec.len() - 1) as u32)
 }
 
 impl POINTSReader {
     pub fn new(config: Config, vb: VarBuilder) -> Result<Self> {
         // Vision encoder (Qwen2-VL)
-        // The merger inside already projects to 3584 dims which matches LLM input
         let vision_encoder = Qwen2VLVisionModel::new(
             config.vision_config.clone(),
             vb.pp("vision_encoder"),
         )?;
 
+        // Vision projector: 1280 -> 5120 (via spatial merge) -> 2048
+        let vision_projector = VisionProjector::new(
+            1280,                         // input_dim (vision transformer blocks output, NOT merger)
+            5120,                         // intermediate_dim (1280 * 4 after 2x2 spatial merge)
+            2048,                         // output_dim (Qwen2.5-2B hidden_size)
+            config.vision_config.layer_norm_eps,
+            2,                            // spatial_merge_size (2x2)
+            vb.pp("vision_projector"),
+        )?;
+
         // Language model (Qwen2.5-2B)
         let language_model = Qwen2::new(&config.text_config, vb.pp("llm"))?;
 
+        let device = vb.device().clone();
+
         Ok(Self {
             vision_encoder,
+            vision_projector,
             language_model,
             config,
+            device,
         })
     }
 
     /// Encode image to visual features
-    /// The Qwen2-VL encoder with merger outputs features ready for the language model
+    /// Returns vision embeddings in LLM's hidden space (2048 dims)
     pub fn encode_image(&self, image: &Tensor) -> Result<Tensor> {
-        // Get visual tokens from Qwen2-VL (already projected to 3584 dims by merger)
-        self.vision_encoder.forward(image)
+        // Use vision encoder WITHOUT its internal merger (vision_projector expects 1280 dims)
+        // Output: [batch, 1024, 1280] for 448x448 image (32x32 grid)
+        let vision_features = self.vision_encoder.forward_without_merger(image)?;
+
+        eprintln!("   [encode_image] Vision features: {:?}", vision_features.shape());
+
+        // Apply vision projector: expects [batch, num_tokens, 1280] input
+        // Outputs: [batch, 256, 2048] after spatial merge (32x32 → 16x16) + projection
+        self.vision_projector.forward(&vision_features)
     }
 
-    /// Generate text from image and prompt
-    ///
-    /// This performs autoregressive text generation conditioned on visual features.
-    /// The visual tokens are prepended to the text prompt embeddings before generation.
+    /// Encode preprocessed image patches to visual features
+    /// Input: patches from Qwen2VLImageProcessor [num_patches, patch_dim]
+    /// Returns vision embeddings in LLM's hidden space (2048 dims)
+    pub fn encode_image_preprocessed(&self, patches: &Tensor, grid_thw: (usize, usize, usize)) -> Result<Tensor> {
+        // Use vision encoder WITHOUT its internal merger (vision_projector expects 1280 dims)
+        let vision_features = self.vision_encoder.forward_without_merger_preprocessed(patches, grid_thw)?;
+
+        // Apply vision projector
+        self.vision_projector.forward(&vision_features)
+    }
+
+    /// Perform 2×2 spatial merge WITHOUT increasing hidden dim
+    /// Just reduces spatial resolution via average pooling
+    fn spatial_merge_2x2_no_layernorm(&self, x: &Tensor) -> Result<Tensor> {
+        let (batch, num_tokens, hidden) = x.dims3()?;
+        let grid_size = (num_tokens as f64).sqrt() as usize;
+
+        // Reshape to spatial grid: [batch, grid_h, grid_w, hidden]
+        let x = x.reshape((batch, grid_size, grid_size, hidden))?;
+
+        // Spatial merge 2×2 via average pooling
+        let merge_size = 2;
+        let new_grid = grid_size / merge_size;
+
+        let mut all_merged = Vec::new();
+        for b in 0..batch {
+            let mut batch_tokens = Vec::new();
+            for i in 0..new_grid {
+                for j in 0..new_grid {
+                    let h_start = i * merge_size;
+                    let w_start = j * merge_size;
+
+                    // Extract 2×2 region: [1, 2, 2, hidden]
+                    let region = x.i((
+                        b..b + 1,
+                        h_start..h_start + merge_size,
+                        w_start..w_start + merge_size,
+                        ..,
+                    ))?;
+
+                    // Average over spatial dims: [1, 2, 2, hidden] → [hidden]
+                    let averaged = region.mean(1)?.mean(1)?.squeeze(0)?;
+                    batch_tokens.push(averaged);
+                }
+            }
+            // Stack tokens: [new_grid*new_grid, hidden]
+            let batch_result = Tensor::stack(&batch_tokens, 0)?;
+            all_merged.push(batch_result);
+        }
+
+        // Stack batches: [batch, new_grid*new_grid, hidden]
+        Tensor::stack(&all_merged, 0)
+    }
+
+    /// Generate text from vision features and prompt tokens (simple API)
     ///
     /// # Arguments
-    /// * `vision_embeds` - Visual features from encode_image() [batch, num_visual_tokens, hidden_size]
-    /// * `prompt_tokens` - Tokenized text prompt [batch, seq_len]
+    /// * `image` - Input image tensor [batch, channels, height, width]
+    /// * `prompt_tokens` - Tokenized text prompt [seq_len]
     /// * `max_new_tokens` - Maximum number of tokens to generate
-    /// * `temperature` - Sampling temperature (1.0 = no change, <1.0 = more focused)
-    /// * `top_p` - Nucleus sampling threshold
     ///
     /// # Returns
-    /// Generated token IDs [batch, generated_len]
+    /// Generated token IDs (including prompt)
     pub fn generate(
-        &self,
-        vision_embeds: &Tensor,
-        prompt_tokens: &Tensor,
+        &mut self,
+        image: &Tensor,
+        prompt_tokens: &[u32],
         max_new_tokens: usize,
-        temperature: f64,
-        top_p: f64,
     ) -> Result<Vec<u32>> {
-        let device = vision_embeds.device();
-        let (batch_size, num_visual_tokens, _hidden_size) = vision_embeds.dims3()?;
+        let config = GenerationConfig::greedy(max_new_tokens);
+        self.generate_with_config(image, prompt_tokens, &config)
+    }
 
-        if batch_size != 1 {
-            candle::bail!("Only batch_size=1 is currently supported for generation");
+    /// Generate text with full control over sampling parameters
+    ///
+    /// This performs vision-conditioned text generation by:
+    /// 1. Encoding the image to get visual embeddings
+    /// 2. Prefill: Processing vision + prompt together to populate KV-cache
+    /// 3. Generation: Sampling tokens autoregressively with repetition penalty, temperature, top-p, top-k
+    ///
+    /// # Arguments
+    /// * `image` - Input image tensor [batch, channels, height, width]
+    /// * `prompt_tokens` - Tokenized text prompt [seq_len]
+    /// * `config` - Generation configuration (temperature, top_p, repetition_penalty, etc.)
+    ///
+    /// # Returns
+    /// Generated token IDs (including prompt)
+    /// Generate text using preprocessed image patches from Qwen2VLImageProcessor
+    pub fn generate_with_config_preprocessed(
+        &mut self,
+        patches: &Tensor,
+        grid_thw: (usize, usize, usize),
+        prompt_tokens: &[u32],
+        config: &GenerationConfig,
+    ) -> Result<Vec<u32>> {
+        // Clear any existing KV cache
+        self.language_model.clear_kv_cache();
+
+        // Step 1: Encode preprocessed patches to get vision features
+        let vision_embeds = self.encode_image_preprocessed(patches, grid_thw)?; // [1, num_vision_tokens, hidden_size]
+        let num_vision_tokens = vision_embeds.dim(1)?;
+
+        // Debug: Check if vision embeddings are non-zero
+        let vision_sum = vision_embeds.to_dtype(candle::DType::F32)?.abs()?.sum_all()?.to_scalar::<f32>()?;
+        eprintln!("   Vision embeddings sum(abs): {:.2e} (should be non-zero)", vision_sum);
+
+        let mut tokens = prompt_tokens.to_vec();
+
+        eprintln!("   Starting generation with {} vision tokens + {} text tokens...", num_vision_tokens, tokens.len());
+
+        // Step 2: PREFILL PHASE - Process vision + prompt together to populate KV-cache
+        // The prompt contains <|image_pad|> token (151655) which should be REPLACED by vision embeddings
+        eprintln!("   Prefill phase: processing vision + prompt...");
+
+        // Find <|image_pad|> token position (token ID: 151655)
+        const IMAGE_PAD_TOKEN: u32 = 151655;
+        let image_pad_pos = tokens.iter().position(|&t| t == IMAGE_PAD_TOKEN);
+
+        let prefill_embeds = if let Some(pad_idx) = image_pad_pos {
+            // Split prompt at image_pad position
+            let before_image = &tokens[..pad_idx];
+            let after_image = &tokens[pad_idx + 1..];
+
+            eprintln!("   Found <|image_pad|> at position {}, splitting: {} tokens before, {} after",
+                     pad_idx, before_image.len(), after_image.len());
+
+            // Get embeddings for each part
+            let before_embeds = if !before_image.is_empty() {
+                let before_tensor = Tensor::new(before_image, &self.device)?.unsqueeze(0)?;
+                self.language_model.embed_tokens().forward(&before_tensor)?
+            } else {
+                Tensor::zeros((1, 0, 2048), vision_embeds.dtype(), &self.device)?
+            };
+
+            let after_embeds = if !after_image.is_empty() {
+                let after_tensor = Tensor::new(after_image, &self.device)?.unsqueeze(0)?;
+                self.language_model.embed_tokens().forward(&after_tensor)?
+            } else {
+                Tensor::zeros((1, 0, 2048), vision_embeds.dtype(), &self.device)?
+            };
+
+            // Concatenate: before + vision + after
+            Tensor::cat(&[&before_embeds, &vision_embeds, &after_embeds], 1)?
+        } else {
+            // No image_pad token, fall back to old behavior (vision before text)
+            eprintln!("   No <|image_pad|> token found, prepending vision embeddings");
+            let text_tensor = Tensor::new(&tokens[..], &self.device)?.unsqueeze(0)?;
+            let text_embeds = self.language_model.embed_tokens().forward(&text_tensor)?;
+            Tensor::cat(&[&vision_embeds, &text_embeds], 1)?
+        };
+
+        eprintln!("   Prefill embeds shape: {:?}", prefill_embeds.shape());
+        let logits = self.language_model.forward_embeds_all(&prefill_embeds, 0)?;
+
+        // Get first generated token from prefill using sampling
+        let last_logits = logits.i((.., logits.dim(1)? - 1, ..))?;
+        let generated_tokens_so_far = &tokens[prompt_tokens.len()..]; // Only count newly generated tokens for repetition penalty
+        let mut next_token = sample_token(&last_logits.squeeze(0)?, config, generated_tokens_so_far)?;
+        tokens.push(next_token);
+
+        eprintln!("   Prefill complete. First generated token: {}", next_token);
+
+        // Check for EOS
+        if next_token == 151643 || next_token == 151645 {
+            eprintln!("   Hit EOS token at prefill");
+            return Ok(tokens);
         }
 
-        // Get text embeddings from language model
-        let text_embeds = self.language_model.embed(prompt_tokens)?;
+        // Step 3: GENERATION PHASE - Use KV-cache for subsequent tokens
+        let cache_len = prefill_embeds.dim(1)?;
+        for idx in 0..config.max_new_tokens - 1 {
+            let input_ids = Tensor::new(&[next_token], &self.device)?.unsqueeze(0)?;
+            let logits = self.language_model.forward(&input_ids, cache_len + idx)?;
 
-        // Concatenate visual and text embeddings: [batch, num_visual_tokens + prompt_len, hidden_size]
-        let input_embeds = Tensor::cat(&[vision_embeds, &text_embeds], 1)?;
+            // Extract last token logits: [1, 1, vocab_size] -> [vocab_size]
+            let last_logits = logits.i((.., logits.dim(1)? - 1, ..))?;
+            let generated_tokens_so_far = &tokens[prompt_tokens.len()..];
+            let next_token_new = sample_token(&last_logits.squeeze(0)?, config, generated_tokens_so_far)?;
+            tokens.push(next_token_new);
 
-        // Initialize generated tokens with prompt
-        let mut generated_tokens: Vec<u32> = prompt_tokens
-            .to_vec1::<u32>()?;
+            // Check for EOS
+            if next_token_new == 151643 || next_token_new == 151645 {
+                eprintln!("   Hit EOS token at step {}", idx + 1);
+                break;
+            }
 
-        // Autoregressive generation loop
-        for _ in 0..max_new_tokens {
-            // Forward pass through language model
-            let logits = self.language_model.forward_with_embeds(&input_embeds)?;
+            next_token = next_token_new;
+        }
 
-            // Get logits for last token: [batch, vocab_size]
-            let next_token_logits = logits.i((.., logits.dim(1)? - 1, ..))?;
+        Ok(tokens)
+    }
 
-            // Apply temperature scaling
-            let next_token_logits = if temperature != 1.0 {
-                (next_token_logits / temperature)?
+    pub fn generate_with_config(
+        &mut self,
+        image: &Tensor,
+        prompt_tokens: &[u32],
+        config: &GenerationConfig,
+    ) -> Result<Vec<u32>> {
+        // Clear any existing KV cache
+        self.language_model.clear_kv_cache();
+
+        // Step 1: Encode image to get vision features
+        let vision_embeds = self.encode_image(image)?; // [1, num_vision_tokens, hidden_size]
+        let num_vision_tokens = vision_embeds.dim(1)?;
+
+        // Debug: Check if vision embeddings are non-zero
+        let vision_sum = vision_embeds.to_dtype(candle::DType::F32)?.abs()?.sum_all()?.to_scalar::<f32>()?;
+        eprintln!("   Vision embeddings sum(abs): {:.2e} (should be non-zero)", vision_sum);
+
+        let mut tokens = prompt_tokens.to_vec();
+
+        eprintln!("   Starting generation with {} vision tokens + {} text tokens...", num_vision_tokens, tokens.len());
+
+        // Step 2: PREFILL PHASE - Process vision + prompt together to populate KV-cache
+        // The prompt contains <|image_pad|> token (151655) which should be REPLACED by vision embeddings
+        eprintln!("   Prefill phase: processing vision + prompt...");
+
+        // Find <|image_pad|> token position (token ID: 151655)
+        const IMAGE_PAD_TOKEN: u32 = 151655;
+        let image_pad_pos = tokens.iter().position(|&t| t == IMAGE_PAD_TOKEN);
+
+        let prefill_embeds = if let Some(pad_idx) = image_pad_pos {
+            // Split prompt at image_pad position
+            let before_image = &tokens[..pad_idx];
+            let after_image = &tokens[pad_idx + 1..];
+
+            eprintln!("   Found <|image_pad|> at position {}, splitting: {} tokens before, {} after",
+                     pad_idx, before_image.len(), after_image.len());
+
+            // Get embeddings for each part
+            let before_embeds = if !before_image.is_empty() {
+                let before_tensor = Tensor::new(before_image, &self.device)?.unsqueeze(0)?;
+                self.language_model.embed_tokens().forward(&before_tensor)?
             } else {
-                next_token_logits
+                Tensor::zeros((1, 0, 2048), vision_embeds.dtype(), &self.device)?
             };
 
-            // Sample next token
-            let next_token = if top_p < 1.0 {
-                Self::sample_top_p(&next_token_logits, top_p)?
+            let after_embeds = if !after_image.is_empty() {
+                let after_tensor = Tensor::new(after_image, &self.device)?.unsqueeze(0)?;
+                self.language_model.embed_tokens().forward(&after_tensor)?
             } else {
-                Self::sample_multinomial(&next_token_logits)?
+                Tensor::zeros((1, 0, 2048), vision_embeds.dtype(), &self.device)?
             };
 
-            generated_tokens.push(next_token);
+            // Concatenate: before + vision + after
+            Tensor::cat(&[&before_embeds, &vision_embeds, &after_embeds], 1)?
+        } else {
+            // No image_pad token, fall back to old behavior (vision before text)
+            eprintln!("   No <|image_pad|> token found, prepending vision embeddings");
+            let text_tensor = Tensor::new(&tokens[..], &self.device)?.unsqueeze(0)?;
+            let text_embeds = self.language_model.embed_tokens().forward(&text_tensor)?;
+            Tensor::cat(&[&vision_embeds, &text_embeds], 1)?
+        };
 
-            // Check for EOS token (Qwen2 uses 151643 and 151645)
+        eprintln!("   Prefill embeds shape: {:?}", prefill_embeds.shape());
+        let logits = self.language_model.forward_embeds_all(&prefill_embeds, 0)?;
+
+        // Get first generated token from prefill using sampling
+        let last_logits = logits.i((.., logits.dim(1)? - 1, ..))?;
+        let generated_tokens_so_far = &tokens[prompt_tokens.len()..]; // Only count newly generated tokens for repetition penalty
+        let mut next_token = sample_token(&last_logits.squeeze(0)?, config, generated_tokens_so_far)?;
+        tokens.push(next_token);
+
+        eprintln!("   Prefill complete. First generated token: {}", next_token);
+
+        // Check for EOS
+        if next_token == 151643 || next_token == 151645 {
+            eprintln!("   Hit EOS token at prefill");
+            return Ok(tokens);
+        }
+
+        // Step 3: GENERATION PHASE - Use KV-cache for subsequent tokens
+        eprintln!("   Generation phase: using KV-cache for remaining tokens...");
+        let seqlen_offset = num_vision_tokens + prompt_tokens.len(); // Vision tokens + prompt
+
+        for step in 1..config.max_new_tokens {
+            // Only process the last generated token (KV-cache handles the rest)
+            let input_ids = Tensor::new(&[*tokens.last().unwrap()], &self.device)?.unsqueeze(0)?;
+            let logits = self.language_model.forward(&input_ids, seqlen_offset + step - 1)?;
+
+            let last_logits = logits.i((.., 0, ..))?; // Single token output
+            let generated_tokens_so_far = &tokens[prompt_tokens.len()..]; // Only generated tokens for repetition penalty
+            let next_token = sample_token(&last_logits.squeeze(0)?, config, generated_tokens_so_far)?;
+
+            tokens.push(next_token);
+
+            // Check for EOS token
             if next_token == 151643 || next_token == 151645 {
+                eprintln!("   Hit EOS token at step {}", step);
                 break;
             }
 
-            // Get embedding for next token and append to input
-            let next_token_tensor = Tensor::new(&[next_token], device)?.unsqueeze(0)?;
-            let next_token_embed = self.language_model.embed(&next_token_tensor)?;
-            input_embeds = Tensor::cat(&[&input_embeds, &next_token_embed], 1)?;
-        }
-
-        Ok(generated_tokens)
-    }
-
-    /// Sample token using multinomial sampling
-    fn sample_multinomial(logits: &Tensor) -> Result<u32> {
-        let logits = logits.to_vec1::<f32>()?;
-
-        // Softmax
-        let max_logit = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        let exp_logits: Vec<f32> = logits.iter().map(|&x| (x - max_logit).exp()).collect();
-        let sum_exp: f32 = exp_logits.iter().sum();
-        let probs: Vec<f32> = exp_logits.iter().map(|&x| x / sum_exp).collect();
-
-        // Sample
-        let mut rng = rand::thread_rng();
-        let dist = rand::distributions::WeightedIndex::new(&probs)
-            .map_err(|e| candle::Error::Msg(format!("Sampling error: {}", e)))?;
-        Ok(dist.sample(&mut rng) as u32)
-    }
-
-    /// Sample token using top-p (nucleus) sampling
-    fn sample_top_p(logits: &Tensor, top_p: f64) -> Result<u32> {
-        let mut logits_vec = logits.to_vec1::<f32>()?;
-
-        // Get indices sorted by probability (descending)
-        let mut indices: Vec<usize> = (0..logits_vec.len()).collect();
-        indices.sort_by(|&i, &j| logits_vec[j].partial_cmp(&logits_vec[i]).unwrap());
-
-        // Softmax
-        let max_logit = logits_vec.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        let exp_logits: Vec<f32> = logits_vec.iter().map(|&x| (x - max_logit).exp()).collect();
-        let sum_exp: f32 = exp_logits.iter().sum();
-
-        // Accumulate probabilities until we exceed top_p
-        let mut cumsum = 0.0;
-        let mut cutoff_idx = indices.len();
-        for (i, &idx) in indices.iter().enumerate() {
-            cumsum += exp_logits[idx] / sum_exp;
-            if cumsum > top_p as f32 {
-                cutoff_idx = i + 1;
-                break;
+            if step < 5 || step % 10 == 0 {
+                eprintln!("   Generated {} tokens...", step + 1);
             }
         }
 
-        // Zero out probabilities outside top-p
-        for &idx in &indices[cutoff_idx..] {
-            logits_vec[idx] = f32::NEG_INFINITY;
-        }
-
-        // Sample from filtered distribution
-        let new_logits = Tensor::from_vec(logits_vec, logits.shape(), logits.device())?;
-        Self::sample_multinomial(&new_logits)
+        Ok(tokens)
     }
-}
 
-/// Helper trait to add embed() and forward_with_embeds() to Qwen2 model
-trait Qwen2Embedding {
-    fn embed(&self, tokens: &Tensor) -> Result<Tensor>;
-    fn forward_with_embeds(&self, embeds: &Tensor) -> Result<Tensor>;
+    /// Get reference to the language model for advanced generation
+    pub fn language_model_mut(&mut self) -> &mut Qwen2 {
+        &mut self.language_model
+    }
 }
 
 /// Document-specific prompts for text extraction

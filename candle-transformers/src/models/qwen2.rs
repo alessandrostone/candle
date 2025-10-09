@@ -361,6 +361,37 @@ impl Model {
         xs.apply(&self.norm)
     }
 
+    /// Forward pass with pre-computed embeddings instead of token IDs
+    /// Useful for vision-language models where vision features are concatenated with text embeddings
+    pub fn forward_embeds(
+        &mut self,
+        embeddings: &Tensor,
+        seqlen_offset: usize,
+        attn_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let (b_size, seq_len, _hidden_size) = embeddings.dims3()?;
+        let attention_mask: Option<Tensor> = match attn_mask {
+            Some(mask) => Some(self.prepare_attention_mask(mask)?),
+            None => {
+                if seq_len <= 1 {
+                    None
+                } else {
+                    Some(self.prepare_causal_attention_mask(b_size, seq_len, seqlen_offset)?)
+                }
+            }
+        };
+        let mut xs = embeddings.clone();
+        for layer in self.layers.iter_mut() {
+            xs = layer.forward(&xs, attention_mask.as_ref(), seqlen_offset)?
+        }
+        xs.apply(&self.norm)
+    }
+
+    /// Get embedding layer for external use
+    pub fn embed_tokens(&self) -> &candle_nn::Embedding {
+        &self.embed_tokens
+    }
+
     pub fn clear_kv_cache(&mut self) {
         for layer in self.layers.iter_mut() {
             layer.clear_kv_cache()
@@ -394,6 +425,18 @@ impl ModelForCausalLM {
             .forward(input_ids, seqlen_offset, None)?
             .narrow(1, seq_len - 1, 1)?
             .apply(&self.lm_head)
+    }
+
+    /// Forward pass with embeddings, returns logits for all positions
+    /// Note: For vision-language models, always use seqlen_offset=0 and clear KV cache
+    pub fn forward_embeds_all(&mut self, embeddings: &Tensor, seqlen_offset: usize) -> Result<Tensor> {
+        let hidden_states = self.base_model.forward_embeds(embeddings, seqlen_offset, None)?;
+        hidden_states.apply(&self.lm_head)
+    }
+
+    /// Get access to base model's embedding layer
+    pub fn embed_tokens(&self) -> &candle_nn::Embedding {
+        self.base_model.embed_tokens()
     }
 
     pub fn clear_kv_cache(&mut self) {

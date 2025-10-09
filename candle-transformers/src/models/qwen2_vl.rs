@@ -79,7 +79,7 @@ impl VisionRotaryEmbedding {
         Ok(Self { inv_freq, dim })
     }
 
-    /// Generate rotary embeddings for a sequence of given length
+    /// Generate rotary embeddings for a sequence of given length (1D version)
     pub fn forward(&self, seqlen: usize) -> Result<Tensor> {
         // seq = arange(seqlen)
         let seq = Tensor::arange(0u32, seqlen as u32, self.inv_freq.device())?
@@ -89,6 +89,56 @@ impl VisionRotaryEmbedding {
         let freqs = seq.unsqueeze(1)?.broadcast_mul(&self.inv_freq.unsqueeze(0)?)?;
 
         Ok(freqs)
+    }
+
+    /// Generate 3D rotary embeddings for vision tokens with grid structure
+    /// grid_thw: (temporal, height, width) dimensions
+    pub fn forward_3d(&self, temporal: usize, height: usize, width: usize) -> Result<(Tensor, Tensor)> {
+        // Split embedding dimension into 3 parts for t, h, w
+        let dim_t = self.dim / 4;  // Temporal gets 1/4
+        let dim_spatial = (self.dim - dim_t) / 2;  // Height and width each get 3/8
+
+        // Create position indices for each dimension
+        let t_positions = Tensor::arange(0u32, temporal as u32, self.inv_freq.device())?
+            .to_dtype(self.inv_freq.dtype())?;
+        let h_positions = Tensor::arange(0u32, height as u32, self.inv_freq.device())?
+            .to_dtype(self.inv_freq.dtype())?;
+        let w_positions = Tensor::arange(0u32, width as u32, self.inv_freq.device())?
+            .to_dtype(self.inv_freq.dtype())?;
+
+        // Get frequency vectors for each dimension
+        let inv_freq_t = self.inv_freq.narrow(0, 0, dim_t / 2)?;
+        let inv_freq_h = self.inv_freq.narrow(0, 0, dim_spatial / 2)?;
+        let inv_freq_w = self.inv_freq.narrow(0, 0, dim_spatial / 2)?;
+
+        // Compute rotary embeddings for each dimension
+        let freqs_t = t_positions.unsqueeze(1)?.broadcast_mul(&inv_freq_t.unsqueeze(0)?)?;
+        let freqs_h = h_positions.unsqueeze(1)?.broadcast_mul(&inv_freq_h.unsqueeze(0)?)?;
+        let freqs_w = w_positions.unsqueeze(1)?.broadcast_mul(&inv_freq_w.unsqueeze(0)?)?;
+
+        // Create a grid of all position combinations: (t, h, w)
+        let seq_len = temporal * height * width;
+        let mut all_freqs = Vec::new();
+
+        for t in 0..temporal {
+            for h in 0..height {
+                for w in 0..width {
+                    // Concatenate frequencies from all three dimensions
+                    let freq_t = freqs_t.get(t)?;
+                    let freq_h = freqs_h.get(h)?;
+                    let freq_w = freqs_w.get(w)?;
+
+                    let combined = Tensor::cat(&[&freq_t, &freq_h, &freq_w], 0)?;
+                    all_freqs.push(combined);
+                }
+            }
+        }
+
+        // Stack all position embeddings: (seq_len, dim/2)
+        let freqs = Tensor::stack(&all_freqs, 0)?;
+
+        // Return cos and sin
+        Ok((freqs.cos()?, freqs.sin()?))
     }
 }
 
@@ -134,39 +184,27 @@ impl PatchEmbed {
         // Input x: [batch, channels, height, width]
         let (batch, channels, height, width) = x.dims4()?;
 
-        // Calculate number of patches
-        let num_patches_h = height / self.patch_size;
-        let num_patches_w = width / self.patch_size;
+        // IMPORTANT: Qwen2-VL requires temporal_patch_size=2 for 3D convolution
+        // For images, duplicate the frame to create [batch, channels, 2, height, width]
+        let x = Tensor::stack(&[x, x], 2)?; // [batch, channels, 2, height, width]
 
-        // Extract patches: unfold spatially
-        // For simplicity, we'll process patch by patch
-        let mut patches = Vec::new();
+        eprintln!("   [PatchEmbed] Input after temporal duplication: {:?}", x.shape());
 
-        for i in 0..num_patches_h {
-            for j in 0..num_patches_w {
-                let h_start = i * self.patch_size;
-                let w_start = j * self.patch_size;
+        // Apply 3D convolution directly on the full image
+        // This will extract patches automatically with stride=(temporal_patch_size, patch_size, patch_size)
+        // Input: [batch, channels, 2, height, width]
+        // Output: [batch, embed_dim, 1, num_patches_h, num_patches_w]
+        let x = self.apply_3d_conv(&x)?;
 
-                // Extract patch [batch, channels, patch_size, patch_size]
-                let patch = x.i((
-                    ..,
-                    ..,
-                    h_start..h_start + self.patch_size,
-                    w_start..w_start + self.patch_size,
-                ))?;
+        eprintln!("   [PatchEmbed] After 3D conv: {:?}", x.shape());
 
-                // Add temporal dimension for 3D conv [batch, channels, temporal=1, h, w]
-                let patch = patch.unsqueeze(2)?;
+        // Flatten spatial dimensions: [batch, embed_dim, 1, h, w] -> [batch, embed_dim, h*w]
+        let (b, embed_dim, _t, h, w) = x.dims5()?;
+        let num_patches = h * w;
+        let x = x.reshape((b, embed_dim, num_patches))?;
 
-                // Apply 3D convolution (currently a workaround using 2D)
-                let embedded = self.conv3d_workaround(&patch)?;
-
-                patches.push(embedded);
-            }
-        }
-
-        // Stack patches: [batch, num_patches, embed_dim]
-        let x = Tensor::stack(&patches, 1)?;
+        // Transpose to [batch, num_patches, embed_dim]
+        let x = x.transpose(1, 2)?;
 
         // Apply bias if present
         let x = match &self.proj_bias {
@@ -177,40 +215,106 @@ impl PatchEmbed {
         Ok(x)
     }
 
-    /// Workaround for 3D convolution using 2D conv
-    /// Process each temporal slice and combine
-    fn conv3d_workaround(&self, x: &Tensor) -> Result<Tensor> {
+    /// Apply 3D convolution using 2D conv workaround
+    /// Processes full image with stride to extract patches
+    /// Input: [batch, channels, 2, height, width]
+    /// Output: [batch, embed_dim, 1, num_patches_h, num_patches_w]
+    fn apply_3d_conv(&self, x: &Tensor) -> Result<Tensor> {
         let (batch, c, t, h, w) = x.dims5()?;
 
-        // For single-frame images, we need to pad temporal dimension
-        // The weights expect temporal_patch_size=2, but we have t=1
-        // So we need to pad or slice the weights appropriately
-
-        // Slice weights to use only first temporal slice
-        // weights: [embed_dim, channels, 2, 14, 14] -> use [:, :, 0:1, :, :]
-        let weight_slice = self.proj_weight.i((.., .., 0..1, .., ..))?;
-
-        // Merge temporal into channels: [batch, c*t, h, w]
+        // Merge temporal dimension into channels: [batch, c*t, h, w]
+        // This allows us to use 2D conv to simulate 3D conv
         let x = x.reshape((batch, c * t, h, w))?;
 
-        // Reshape sliced weights: [embed_dim, channels, 1, 14, 14] -> [embed_dim, channels*1, 14, 14]
-        let (out_c, in_c, _t, h, w) = weight_slice.dims5()?;
-        let weight_2d = weight_slice.reshape((out_c, in_c * t, h, w))?;
+        // Reshape 3D weights: [embed_dim, channels, 2, 14, 14] -> [embed_dim, channels*2, 14, 14]
+        let (out_c, in_c, _t, kh, kw) = self.proj_weight.dims5()?;
+        let weight_2d = self.proj_weight.reshape((out_c, in_c * t, kh, kw))?;
 
-        // Apply 2D convolution with stride=patch_size
+        // Apply 2D convolution with stride=patch_size on full image
+        // This extracts patches automatically
+        // Input: [batch, 6, 448, 448]  (3 channels * 2 temporal)
+        // Kernel: [1280, 6, 14, 14]
+        // Stride: 14
+        // Output: [batch, 1280, 32, 32]  (32 = 448/14 patches)
         let result = x.conv2d(
             &weight_2d,
             0,                  // padding
-            self.patch_size,    // stride = patch_size
+            self.patch_size,    // stride = patch_size to extract non-overlapping patches
             1,                  // dilation
             1,                  // groups
         )?;
 
-        // Result should be [batch, embed_dim, 1, 1] after convolution
-        // Flatten to [batch, embed_dim]
-        result.flatten_from(1)
+        // Add temporal dimension back: [batch, embed_dim, h, w] -> [batch, embed_dim, 1, h, w]
+        let (b, e, h, w) = result.dims4()?;
+        result.reshape((b, e, 1, h, w))
+    }
+
+    /// Process preprocessed patches from Qwen2VLImageProcessor
+    /// Input: [num_patches, channels * temporal_patch_size * patch_size * patch_size]
+    /// Output: [1, num_patches, embed_dim]
+    pub fn forward_preprocessed(&self, patches: &Tensor) -> Result<Tensor> {
+        let (num_patches, _patch_features) = patches.dims2()?;
+
+        // Reshape each patch to [channels, temporal, patch_h, patch_w]
+        // patch_features = 3 * 2 * 14 * 14 = 1176
+        let patches = patches.reshape((
+            num_patches,
+            self.in_channels,
+            self.temporal_patch_size,
+            self.patch_size,
+            self.patch_size,
+        ))?;
+
+        // Apply 3D convolution to each patch
+        // Weights: [embed_dim, channels, temporal, patch_h, patch_w]
+        // For each patch: [channels, temporal, patch_h, patch_w] * weights -> [embed_dim]
+
+        let mut embedded_patches = Vec::new();
+
+        for i in 0..num_patches {
+            let patch = patches.i(i)?; // [channels, temporal, patch_h, patch_w]
+
+            // Apply convolution: patch * weights
+            // This is equivalent to the 3D conv projection
+            let patch_embedded = self.apply_conv_to_patch(&patch)?; // [embed_dim]
+
+            embedded_patches.push(patch_embedded);
+        }
+
+        // Stack: [num_patches, embed_dim]
+        let x = Tensor::stack(&embedded_patches, 0)?;
+
+        // Add batch dimension: [1, num_patches, embed_dim]
+        let x = x.unsqueeze(0)?;
+
+        // Apply bias if present
+        let x = match &self.proj_bias {
+            Some(bias) => x.broadcast_add(&bias.reshape((1, 1, self.embed_dim))?)?,
+            None => x,
+        };
+
+        Ok(x)
+    }
+
+    /// Apply 3D convolution to a single patch
+    /// Input: [channels, temporal, patch_h, patch_w]
+    /// Output: [embed_dim]
+    fn apply_conv_to_patch(&self, patch: &Tensor) -> Result<Tensor> {
+        // Weights: [embed_dim, channels, temporal, patch_h, patch_w]
+        // Patch: [channels, temporal, patch_h, patch_w]
+
+        // Flatten patch: [channels * temporal * patch_h * patch_w]
+        let patch_flat = patch.flatten_all()?;
+
+        // Flatten each filter in weights: [embed_dim, channels * temporal * patch_h * patch_w]
+        let (embed_dim, c, t, h, w) = self.proj_weight.dims5()?;
+        let weights_flat = self.proj_weight.reshape((embed_dim, c * t * h * w))?;
+
+        // Matrix multiply: [embed_dim, features] * [features] -> [embed_dim]
+        weights_flat.matmul(&patch_flat.unsqueeze(1)?)?.squeeze(1)
     }
 }
+
 
 /// Multi-head attention for vision
 pub struct VisionAttention {
@@ -265,9 +369,10 @@ impl VisionAttention {
     }
 
     fn apply_rotary_pos_emb(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
-        // Simplified rotary embedding application
-        // Full implementation would use candle_nn::rotary_emb::rope
-        candle_nn::rotary_emb::rope(x, cos, sin)
+        // Cast cos/sin to match input dtype (important for F16 on GPU)
+        let cos = cos.to_dtype(x.dtype())?;
+        let sin = sin.to_dtype(x.dtype())?;
+        candle_nn::rotary_emb::rope(x, &cos, &sin)
     }
 }
 
@@ -441,7 +546,7 @@ impl Qwen2VLVisionModel {
         let merger = Merger::new(
             config.embed_dim,        // 1280
             5120,                    // intermediate (hardcoded from weights)
-            3584,                    // output dimension (to language model)
+            3584,                    // output dimension
             config.layer_norm_eps,
             vb.pp("merger"),
         )?;
@@ -466,13 +571,22 @@ impl Qwen2VLVisionModel {
         // Patch embedding
         let mut x = self.patch_embed.forward(x)?;
 
-        // Generate rotary embeddings
-        let seq_len = x.dim(1)?;
-        let rope_freqs = self.rotary_emb.forward(seq_len)?;
-        let rope_cos = rope_freqs.cos()?;
-        let rope_sin = rope_freqs.sin()?;
+        // Compute grid dimensions from input shape
+        // Input is [batch, seq_len, hidden], where seq_len = temporal * height * width
+        let (batch, seq_len, _hidden) = x.dims3()?;
 
-        // Transformer blocks
+        // For images: temporal=1, height=width=sqrt(seq_len)
+        let temporal = 1;
+        let spatial_size = (seq_len as f64).sqrt() as usize;
+        let height = spatial_size;
+        let width = spatial_size;
+
+        eprintln!("   [Vision Forward] Grid: t={}, h={}, w={}, seq_len={}", temporal, height, width, seq_len);
+
+        // Generate 3D rotary embeddings based on grid structure
+        let (rope_cos, rope_sin) = self.rotary_emb.forward_3d(temporal, height, width)?;
+
+        // Transformer blocks with 3D RoPE
         for block in &self.blocks {
             x = block.forward(&x, &rope_cos, &rope_sin)?;
         }
@@ -482,7 +596,59 @@ impl Qwen2VLVisionModel {
 
         Ok(x)
     }
+
+    /// Forward without applying the merger (returns blocks output)
+    /// Useful when a custom projection layer is used externally
+    pub fn forward_without_merger(&self, x: &Tensor) -> Result<Tensor> {
+        // Patch embedding
+        let mut x = self.patch_embed.forward(x)?;
+
+        // Compute grid dimensions from input shape
+        let (_batch, seq_len, _hidden) = x.dims3()?;
+
+        // For images: temporal=1, height=width=sqrt(seq_len)
+        let temporal = 1;
+        let spatial_size = (seq_len as f64).sqrt() as usize;
+        let height = spatial_size;
+        let width = spatial_size;
+
+        eprintln!("   [Vision Without Merger] Grid: t={}, h={}, w={}, seq_len={}", temporal, height, width, seq_len);
+
+        // Generate 3D rotary embeddings based on grid structure
+        let (rope_cos, rope_sin) = self.rotary_emb.forward_3d(temporal, height, width)?;
+
+        // Transformer blocks only with 3D RoPE
+        for block in &self.blocks {
+            x = block.forward(&x, &rope_cos, &rope_sin)?;
+        }
+
+        Ok(x)
+    }
+
+    /// Forward with preprocessed patches from Qwen2VLImageProcessor
+    /// Bypasses patch embedding as patches are already extracted
+    pub fn forward_without_merger_preprocessed(
+        &self,
+        patches: &Tensor,
+        grid_thw: (usize, usize, usize),
+    ) -> Result<Tensor> {
+        // Process preprocessed patches through patch embedding
+        let mut x = self.patch_embed.forward_preprocessed(patches)?;
+
+        let (temporal, height, width) = grid_thw;
+
+        // Generate 3D rotary embeddings based on provided grid structure
+        let (rope_cos, rope_sin) = self.rotary_emb.forward_3d(temporal, height, width)?;
+
+        // Transformer blocks with 3D RoPE
+        for block in &self.blocks {
+            x = block.forward(&x, &rope_cos, &rope_sin)?;
+        }
+
+        Ok(x)
+    }
 }
+
 
 // Convenience constructor
 pub fn qwen2_vl_vision_encoder(vb: VarBuilder) -> Result<Qwen2VLVisionModel> {
