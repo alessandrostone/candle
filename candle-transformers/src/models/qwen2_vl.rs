@@ -6,7 +6,7 @@
 //! - Vision-specific rotary position embeddings
 //! - Supports variable resolution images
 
-use candle::{IndexOp, Module, Result, Tensor, D};
+use candle::{DType, IndexOp, Module, Result, Tensor, D};
 use candle_nn::{layer_norm, linear, ops::softmax, LayerNorm, Linear, VarBuilder};
 
 /// Configuration for Qwen2-VL vision encoder
@@ -91,54 +91,102 @@ impl VisionRotaryEmbedding {
         Ok(freqs)
     }
 
-    /// Generate 3D rotary embeddings for vision tokens with grid structure
+    /// Generate 2D rotary embeddings for vision tokens with grid structure
+    /// CORRECTED to match HuggingFace implementation: uses 2D spatial positions with spatial merge reordering
     /// grid_thw: (temporal, height, width) dimensions
-    pub fn forward_3d(&self, temporal: usize, height: usize, width: usize) -> Result<(Tensor, Tensor)> {
-        // Split embedding dimension into 3 parts for t, h, w
-        let dim_t = self.dim / 4;  // Temporal gets 1/4
-        let dim_spatial = (self.dim - dim_t) / 2;  // Height and width each get 3/8
+    /// spatial_merge_size: size of spatial blocks to merge (typically 2 for 2x2 merging)
+    pub fn forward_3d(&self, temporal: usize, height: usize, width: usize, spatial_merge_size: usize) -> Result<(Tensor, Tensor)> {
+        // BUG #12 FIX: HuggingFace reshapes and permutes position IDs to match spatial merging!
+        // This ensures RoPE positions align with how vision projector merges 2x2 blocks.
+        //
+        // PyTorch code:
+        // hpos_ids = hpos_ids.reshape(h // merge_size, merge_size, w // merge_size, merge_size)
+        // hpos_ids = hpos_ids.permute(0, 2, 1, 3).flatten()
 
-        // Create position indices for each dimension
-        let t_positions = Tensor::arange(0u32, temporal as u32, self.inv_freq.device())?
-            .to_dtype(self.inv_freq.dtype())?;
-        let h_positions = Tensor::arange(0u32, height as u32, self.inv_freq.device())?
-            .to_dtype(self.inv_freq.dtype())?;
-        let w_positions = Tensor::arange(0u32, width as u32, self.inv_freq.device())?
-            .to_dtype(self.inv_freq.dtype())?;
+        let original_device = self.inv_freq.device();
 
-        // Get frequency vectors for each dimension
-        let inv_freq_t = self.inv_freq.narrow(0, 0, dim_t / 2)?;
-        let inv_freq_h = self.inv_freq.narrow(0, 0, dim_spatial / 2)?;
-        let inv_freq_w = self.inv_freq.narrow(0, 0, dim_spatial / 2)?;
+        // PERFORMANCE: Compute RoPE on CPU, then move to target device
+        let cpu_device = candle::Device::Cpu;
 
-        // Compute rotary embeddings for each dimension
-        let freqs_t = t_positions.unsqueeze(1)?.broadcast_mul(&inv_freq_t.unsqueeze(0)?)?;
-        let freqs_h = h_positions.unsqueeze(1)?.broadcast_mul(&inv_freq_h.unsqueeze(0)?)?;
-        let freqs_w = w_positions.unsqueeze(1)?.broadcast_mul(&inv_freq_w.unsqueeze(0)?)?;
+        // Step 1: Create height position indices with spatial merge reordering
+        // hpos_ids = torch.arange(h).unsqueeze(1).expand(-1, w)  [h, w]
+        let h_pos = Tensor::arange(0u32, height as u32, &cpu_device)?;
+        let mut hpos_ids = h_pos.unsqueeze(1)?.broadcast_as((height, width))?; // [h, w]
 
-        // Create a grid of all position combinations: (t, h, w)
-        let seq_len = temporal * height * width;
-        let mut all_freqs = Vec::new();
+        // Reshape for spatial merging: [h, w] -> [h/merge, merge, w/merge, merge]
+        let h_blocks = height / spatial_merge_size;
+        let w_blocks = width / spatial_merge_size;
+        hpos_ids = hpos_ids.reshape((h_blocks, spatial_merge_size, w_blocks, spatial_merge_size))?;
 
-        for t in 0..temporal {
-            for h in 0..height {
-                for w in 0..width {
-                    // Concatenate frequencies from all three dimensions
-                    let freq_t = freqs_t.get(t)?;
-                    let freq_h = freqs_h.get(h)?;
-                    let freq_w = freqs_w.get(w)?;
+        // Permute to group 2x2 blocks: [h/merge, w/merge, merge, merge]
+        hpos_ids = hpos_ids.permute((0, 2, 1, 3))?;
 
-                    let combined = Tensor::cat(&[&freq_t, &freq_h, &freq_w], 0)?;
-                    all_freqs.push(combined);
-                }
-            }
+        // Flatten: [h/merge * w/merge * merge * merge] = [h * w]
+        let hpos_ids = hpos_ids.flatten_all()?;
+
+        // Step 2: Create width position indices with spatial merge reordering
+        // wpos_ids = torch.arange(w).unsqueeze(0).expand(h, -1)  [h, w]
+        let w_pos = Tensor::arange(0u32, width as u32, &cpu_device)?;
+        let mut wpos_ids = w_pos.unsqueeze(0)?.broadcast_as((height, width))?; // [h, w]
+
+        // Reshape and permute (same as height)
+        wpos_ids = wpos_ids.reshape((h_blocks, spatial_merge_size, w_blocks, spatial_merge_size))?;
+        wpos_ids = wpos_ids.permute((0, 2, 1, 3))?;
+        let wpos_ids = wpos_ids.flatten_all()?;
+
+        // Step 3: Stack height and width position IDs: [h*w, 2]
+        let pos_ids = Tensor::stack(&[&hpos_ids, &wpos_ids], 1)?;
+
+        // Step 4: Repeat across temporal dimension
+        let mut all_pos_ids = Vec::new();
+        for _ in 0..temporal {
+            all_pos_ids.push(pos_ids.clone());
         }
+        let pos_ids = Tensor::cat(&all_pos_ids.iter().collect::<Vec<_>>(), 0)?; // [t * h * w, 2]
 
-        // Stack all position embeddings: (seq_len, dim/2)
-        let freqs = Tensor::stack(&all_freqs, 0)?;
+        // Step 5: Compute rotary embeddings using max grid size (like PyTorch)
+        let max_grid_size = height.max(width);
+
+        // Generate rotary embeddings for max_grid_size ON CPU
+        let inv_freq_cpu = self.inv_freq.to_device(&cpu_device)?;
+        let max_seq = Tensor::arange(0u32, max_grid_size as u32, &cpu_device)?
+            .to_dtype(inv_freq_cpu.dtype())?;
+        let freqs = max_seq.unsqueeze(1)?.broadcast_mul(&inv_freq_cpu.unsqueeze(0)?)?; // [max_grid_size, dim/2]
+
+        // Step 6: Index embeddings with position IDs (vectorized ON CPU - much faster!)
+        // pos_ids: [total_seq_len, 2] where columns are [h_idx, w_idx]
+        // freqs: [max_grid_size, dim/2]
+
+        // Extract h and w indices: both [total_seq_len]
+        let h_indices = pos_ids.i((.., 0))?.contiguous()?;
+        let w_indices = pos_ids.i((.., 1))?.contiguous()?;
+
+        // Index into freqs tensor using h and w indices (FAST on CPU)
+        // This is equivalent to freqs[h_indices] and freqs[w_indices]
+        let freq_h = freqs.index_select(&h_indices, 0)?; // [total_seq_len, dim/2]
+        let freq_w = freqs.index_select(&w_indices, 0)?; // [total_seq_len, dim/2]
+
+        // ADD h and w frequencies instead of concatenating (both are dim/2)
+        // This combines the 2D spatial information into a single embedding
+        let freqs = (freq_h + freq_w)?; // [total_seq_len, dim/2]
+
+        // NOTE: PyTorch duplicates embeddings (torch.cat((freqs, freqs), dim=-1))
+        // but Candle's rope() function handles this internally, so we keep dim/2
+
+        // Candle's rope function expects [batch_or_1, seq_len, dim/2]
+        // Add batch dimension
+        let freqs = freqs.unsqueeze(0)?; // [1, total_seq_len, dim/2]
+
+        // Compute cos and sin on CPU
+        let cos = freqs.cos()?;
+        let sin = freqs.sin()?;
+
+        // Move results to original device (GPU if needed)
+        let cos = cos.to_device(original_device)?;
+        let sin = sin.to_device(original_device)?;
 
         // Return cos and sin
-        Ok((freqs.cos()?, freqs.sin()?))
+        Ok((cos, sin))
     }
 }
 
@@ -249,6 +297,7 @@ impl PatchEmbed {
         result.reshape((b, e, 1, h, w))
     }
 
+    /// Get reference for forward_preprocessed (public method already exists)
     /// Process preprocessed patches from Qwen2VLImageProcessor
     /// Input: [num_patches, channels * temporal_patch_size * patch_size * patch_size]
     /// Output: [1, num_patches, embed_dim]
@@ -359,7 +408,11 @@ impl VisionAttention {
         let scale = 1.0 / (self.head_dim as f64).sqrt();
         let attn = q.matmul(&k.transpose(D::Minus2, D::Minus1)?)?;
         let attn = (attn * scale)?;
+        // IMPORTANT: PyTorch computes softmax in F32 then converts back for numerical stability
+        let original_dtype = attn.dtype();
+        let attn = attn.to_dtype(DType::F32)?;
         let attn = softmax(&attn, D::Minus1)?;
+        let attn = attn.to_dtype(original_dtype)?;
 
         let out = attn.matmul(&v)?;
         let out = out.transpose(1, 2)?;
@@ -436,14 +489,60 @@ impl VisionBlock {
         // Pre-norm + attention + residual
         let residual = x;
         let x = self.norm1.forward(x)?;
-        let x = self.attn.forward(&x, rope_cos, rope_sin)?;
-        let x = (x + residual)?;
+        let x_attn = self.attn.forward(&x, rope_cos, rope_sin)?;
+        let x = (x_attn + residual)?;
 
         // Pre-norm + MLP + residual
         let residual = &x;
-        let x = self.norm2.forward(&x)?;
-        let x = self.mlp.forward(&x)?;
-        x + residual
+        let x_norm2 = self.norm2.forward(&x)?;
+        let x_mlp = self.mlp.forward(&x_norm2)?;
+        x_mlp + residual
+    }
+
+    pub fn forward_debug(&self, x: &Tensor, rope_cos: &Tensor, rope_sin: &Tensor, block_idx: usize) -> Result<Tensor> {
+        // Pre-norm + attention + residual
+        let residual = x;
+        let x_norm1 = self.norm1.forward(x)?;
+        let x_attn = self.attn.forward(&x_norm1, rope_cos, rope_sin)?;
+        let x_after_attn = (x_attn + residual)?;
+
+        if block_idx == 31 {
+            let x_f32 = x_after_attn.to_dtype(candle::DType::F32)?;
+            let min = x_f32.flatten_all()?.min(0)?.to_vec0::<f32>()?;
+            let max = x_f32.flatten_all()?.max(0)?.to_vec0::<f32>()?;
+            eprintln!("     [Block 31 DEBUG] After attn+residual: min={:.3}, max={:.3}", min, max);
+        }
+
+        // Pre-norm + MLP + residual
+        let residual = &x_after_attn;
+        let x_norm2 = self.norm2.forward(&x_after_attn)?;
+
+        if block_idx == 31 {
+            let x_f32 = x_norm2.to_dtype(candle::DType::F32)?;
+            let min = x_f32.flatten_all()?.min(0)?.to_vec0::<f32>()?;
+            let max = x_f32.flatten_all()?.max(0)?.to_vec0::<f32>()?;
+            eprintln!("     [Block 31 DEBUG] After norm2 (input to MLP): min={:.3}, max={:.3}", min, max);
+        }
+
+        let x_mlp = self.mlp.forward(&x_norm2)?;
+
+        if block_idx == 31 {
+            let x_f32 = x_mlp.to_dtype(candle::DType::F32)?;
+            let min = x_f32.flatten_all()?.min(0)?.to_vec0::<f32>()?;
+            let max = x_f32.flatten_all()?.max(0)?.to_vec0::<f32>()?;
+            eprintln!("     [Block 31 DEBUG] After MLP (before residual): min={:.3}, max={:.3}", min, max);
+        }
+
+        let result = (x_mlp + residual)?;
+
+        if block_idx == 31 {
+            let x_f32 = result.to_dtype(candle::DType::F32)?;
+            let min = x_f32.flatten_all()?.min(0)?.to_vec0::<f32>()?;
+            let max = x_f32.flatten_all()?.max(0)?.to_vec0::<f32>()?;
+            eprintln!("     [Block 31 DEBUG] After MLP+residual: min={:.3}, max={:.3}", min, max);
+        }
+
+        Ok(result)
     }
 }
 
@@ -534,14 +633,22 @@ pub struct Qwen2VLVisionModel {
 
 impl Qwen2VLVisionModel {
     pub fn new(config: VisionConfig, vb: VarBuilder) -> Result<Self> {
+        eprintln!("     Loading patch embed...");
         let patch_embed = PatchEmbed::new(&config, vb.pp("patch_embed"))?;
+        eprintln!("     ✓ Patch embed loaded");
 
+        eprintln!("     Loading {} vision transformer blocks...", config.depth);
         let mut blocks = Vec::with_capacity(config.depth);
         let vb_blocks = vb.pp("blocks");
         for i in 0..config.depth {
+            if i % 10 == 0 {
+                eprintln!("       Block {}/{}...", i, config.depth);
+            }
             blocks.push(VisionBlock::new(&config, vb_blocks.pp(i))?);
         }
+        eprintln!("     ✓ All vision blocks loaded");
 
+        eprintln!("     Loading merger...");
         // Merger: LayerNorm + 2-layer MLP (1280 -> 5120 -> 3584)
         let merger = Merger::new(
             config.embed_dim,        // 1280
@@ -550,13 +657,16 @@ impl Qwen2VLVisionModel {
             config.layer_norm_eps,
             vb.pp("merger"),
         )?;
+        eprintln!("     ✓ Merger loaded");
 
+        eprintln!("     Creating rotary embeddings...");
         // Rotary embeddings
         let rotary_emb = VisionRotaryEmbedding::new(
             config.hidden_size / config.num_heads,
             10000.0,
             vb.device(),
         )?;
+        eprintln!("     ✓ Rotary embeddings created");
 
         Ok(Self {
             patch_embed,
@@ -571,6 +681,12 @@ impl Qwen2VLVisionModel {
         // Patch embedding
         let mut x = self.patch_embed.forward(x)?;
 
+        // DEBUG: Check patch embedding output
+        let x_f32 = x.to_dtype(candle::DType::F32)?;
+        let x_min = x_f32.flatten_all()?.min(0)?.to_vec0::<f32>()?;
+        let x_max = x_f32.flatten_all()?.max(0)?.to_vec0::<f32>()?;
+        eprintln!("   [DEBUG] After patch_embed: min={:.3}, max={:.3}", x_min, x_max);
+
         // Compute grid dimensions from input shape
         // Input is [batch, seq_len, hidden], where seq_len = temporal * height * width
         let (batch, seq_len, _hidden) = x.dims3()?;
@@ -583,12 +699,20 @@ impl Qwen2VLVisionModel {
 
         eprintln!("   [Vision Forward] Grid: t={}, h={}, w={}, seq_len={}", temporal, height, width, seq_len);
 
-        // Generate 3D rotary embeddings based on grid structure
-        let (rope_cos, rope_sin) = self.rotary_emb.forward_3d(temporal, height, width)?;
+        // Generate 2D rotary embeddings based on grid structure (with spatial merging)
+        let (rope_cos, rope_sin) = self.rotary_emb.forward_3d(temporal, height, width, self.config.spatial_merge_size)?;
 
         // Transformer blocks with 3D RoPE
-        for block in &self.blocks {
+        for (i, block) in self.blocks.iter().enumerate() {
             x = block.forward(&x, &rope_cos, &rope_sin)?;
+
+            // DEBUG: Check values after key blocks
+            if i == 0 || i == 1 || i == 5 || i == 15 || i == 31 {
+                let x_f32 = x.to_dtype(candle::DType::F32)?;
+                let x_min = x_f32.flatten_all()?.min(0)?.to_vec0::<f32>()?;
+                let x_max = x_f32.flatten_all()?.max(0)?.to_vec0::<f32>()?;
+                eprintln!("   [DEBUG] After block {}/32: min={:.3}, max={:.3}", i, x_min, x_max);
+            }
         }
 
         // Spatial merger: merges tokens and projects to language model space
@@ -614,8 +738,8 @@ impl Qwen2VLVisionModel {
 
         eprintln!("   [Vision Without Merger] Grid: t={}, h={}, w={}, seq_len={}", temporal, height, width, seq_len);
 
-        // Generate 3D rotary embeddings based on grid structure
-        let (rope_cos, rope_sin) = self.rotary_emb.forward_3d(temporal, height, width)?;
+        // Generate 2D rotary embeddings based on grid structure (with spatial merging)
+        let (rope_cos, rope_sin) = self.rotary_emb.forward_3d(temporal, height, width, self.config.spatial_merge_size)?;
 
         // Transformer blocks only with 3D RoPE
         for block in &self.blocks {
@@ -635,17 +759,45 @@ impl Qwen2VLVisionModel {
         // Process preprocessed patches through patch embedding
         let mut x = self.patch_embed.forward_preprocessed(patches)?;
 
+        // DEBUG: Check patch embedding output
+        let x_f32 = x.to_dtype(candle::DType::F32)?;
+        let x_min = x_f32.flatten_all()?.min(0)?.to_vec0::<f32>()?;
+        let x_max = x_f32.flatten_all()?.max(0)?.to_vec0::<f32>()?;
+        eprintln!("   [DEBUG] After patch_embed (preprocessed): min={:.3}, max={:.3}", x_min, x_max);
+
         let (temporal, height, width) = grid_thw;
 
-        // Generate 3D rotary embeddings based on provided grid structure
-        let (rope_cos, rope_sin) = self.rotary_emb.forward_3d(temporal, height, width)?;
+        // Generate 2D rotary embeddings based on provided grid structure (with spatial merging)
+        let (rope_cos, rope_sin) = self.rotary_emb.forward_3d(temporal, height, width, self.config.spatial_merge_size)?;
 
         // Transformer blocks with 3D RoPE
-        for block in &self.blocks {
-            x = block.forward(&x, &rope_cos, &rope_sin)?;
+        for (i, block) in self.blocks.iter().enumerate() {
+            if i == 31 {
+                x = block.forward_debug(&x, &rope_cos, &rope_sin, i)?;
+            } else {
+                x = block.forward(&x, &rope_cos, &rope_sin)?;
+            }
+
+            // DEBUG: Check values after blocks, especially late ones
+            if i == 0 || i == 1 || i == 5 || i == 15 || i >= 20 {
+                let x_f32 = x.to_dtype(candle::DType::F32)?;
+                let x_min = x_f32.flatten_all()?.min(0)?.to_vec0::<f32>()?;
+                let x_max = x_f32.flatten_all()?.max(0)?.to_vec0::<f32>()?;
+                eprintln!("   [DEBUG] After block {}/32: min={:.3}, max={:.3}", i, x_min, x_max);
+            }
         }
 
+        // NOTE: Block 31 produces extreme values (min~-1259, max~23) but this is EXPECTED!
+        // PyTorch also produces similar extreme values (min~-950, max~71)
+        // The vision projector's LayerNorm normalizes these back to reasonable range
+        // So we should NOT clip or modify these values
+
         Ok(x)
+    }
+
+    /// Get reference to patch embedding for debugging
+    pub fn patch_embed_ref(&self) -> &PatchEmbed {
+        &self.patch_embed
     }
 }
 

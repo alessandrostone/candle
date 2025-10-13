@@ -325,16 +325,69 @@ impl Model {
 
     fn prepare_attention_mask(&self, attn_mask: &Tensor) -> Result<Tensor> {
         let (b_sz, sql_len) = attn_mask.dims2()?;
-        let mut mask: Vec<Tensor> = vec![];
+
+        // Create attention mask values directly without where_cond or complex operations
+        // attn_mask is 2D: [batch, seq_len] with 1 for positions to attend, 0 for positions to mask
+        // We need to expand to 4D: [batch, 1, seq_len, seq_len]
+
+        // Build the mask manually
+        let mut mask_values = Vec::new();
+        let attn_vec = attn_mask.to_vec2::<f32>()?;
+
         for b in 0..b_sz {
-            mask.push(attn_mask.i((b, ..))?.expand((1, 1, sql_len, sql_len))?);
+            let row = &attn_vec[b];
+            // Create seq_len x seq_len mask for this batch
+            for i in 0..sql_len {
+                for j in 0..sql_len {
+                    // Can position i attend to position j?
+                    // Yes if both positions have attention enabled (value = 1)
+                    let can_attend = row[i] > 0.5 && row[j] > 0.5 && i >= j; // Causal: can only attend to past
+                    mask_values.push(if can_attend { 0.0 } else { -1e9 });
+                }
+            }
         }
-        let mask = Tensor::cat(&mask, 0)?;
-        let on_true = mask.zeros_like()?.to_dtype(self.dtype)?;
-        let on_false = Tensor::new(f32::NEG_INFINITY, &self.device)?
-            .broadcast_as(mask.shape())?
-            .to_dtype(self.dtype)?;
-        mask.where_cond(&on_true, &on_false)
+
+        Tensor::from_vec(
+            mask_values,
+            (b_sz, 1, sql_len, sql_len),
+            &self.device
+        )?.to_dtype(self.dtype)
+    }
+
+    /// Create mixed attention mask for vision-language models
+    /// Vision tokens get bidirectional attention, text tokens get causal
+    pub fn prepare_mixed_attention_mask(&self, seq_len: usize, vision_start: usize, vision_end: usize) -> Result<Tensor> {
+        let mut mask_values: Vec<f32> = Vec::new();
+
+        // Create seq_len x seq_len mask
+        for i in 0..seq_len {
+            for j in 0..seq_len {
+                let is_vision_i = i >= vision_start && i < vision_end;
+                let is_vision_j = j >= vision_start && j < vision_end;
+
+                let can_attend = if is_vision_i && is_vision_j {
+                    // Vision tokens can attend to all other vision tokens (bidirectional)
+                    true
+                } else if is_vision_i && !is_vision_j {
+                    // Vision tokens can attend to text before them
+                    j < vision_start
+                } else if !is_vision_i && is_vision_j {
+                    // Text tokens can attend to vision if vision comes before
+                    i > vision_end
+                } else {
+                    // Text-to-text: causal (can only attend to past)
+                    i >= j
+                };
+
+                mask_values.push(if can_attend { 0.0f32 } else { -1e9f32 });
+            }
+        }
+
+        Tensor::from_vec(
+            mask_values,
+            (1, 1, seq_len, seq_len),
+            &self.device
+        )?.to_dtype(self.dtype)
     }
 
     pub fn forward(
@@ -431,6 +484,42 @@ impl ModelForCausalLM {
     /// Note: For vision-language models, always use seqlen_offset=0 and clear KV cache
     pub fn forward_embeds_all(&mut self, embeddings: &Tensor, seqlen_offset: usize) -> Result<Tensor> {
         let hidden_states = self.base_model.forward_embeds(embeddings, seqlen_offset, None)?;
+        hidden_states.apply(&self.lm_head)
+    }
+
+    /// Forward pass with embeddings and attention mask, returns logits for all positions
+    /// For vision-language models where you need explicit attention masks
+    pub fn forward_embeds_all_with_mask(&mut self, embeddings: &Tensor, seqlen_offset: usize, attention_mask: Option<&Tensor>) -> Result<Tensor> {
+        let hidden_states = self.base_model.forward_embeds(embeddings, seqlen_offset, attention_mask)?;
+        hidden_states.apply(&self.lm_head)
+    }
+
+    /// Forward pass with NO masking for vision-language models
+    /// Vision tokens need bidirectional attention, so we disable all masking
+    pub fn forward_embeds_no_mask(&mut self, embeddings: &Tensor) -> Result<Tensor> {
+        // Pass None for attention mask to disable all masking
+        let (_b_size, _seq_len, _hidden_size) = embeddings.dims3()?;
+        let mut xs = embeddings.clone();
+        for layer in self.base_model.layers.iter_mut() {
+            xs = layer.forward(&xs, None, 0)?;  // None = no masking at all
+        }
+        let hidden_states = xs.apply(&self.base_model.norm)?;
+        hidden_states.apply(&self.lm_head)
+    }
+
+    /// Forward pass with mixed attention mask (for CPU/CUDA testing)
+    /// Creates F32 mask, may have dtype issues on Metal
+    pub fn forward_embeds_mixed_attention_cpu(&mut self, embeddings: &Tensor, vision_start: usize, vision_end: usize) -> Result<Tensor> {
+        let seq_len = embeddings.dim(1)?;
+        // Create mask in F32 (works better on CPU)
+        let attention_mask = self.base_model.prepare_mixed_attention_mask(seq_len, vision_start, vision_end)?;
+
+        let (_b_size, _seq_len, _hidden_size) = embeddings.dims3()?;
+        let mut xs = embeddings.clone();
+        for layer in self.base_model.layers.iter_mut() {
+            xs = layer.forward(&xs, Some(&attention_mask), 0)?;
+        }
+        let hidden_states = xs.apply(&self.base_model.norm)?;
         hidden_states.apply(&self.lm_head)
     }
 

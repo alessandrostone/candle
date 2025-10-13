@@ -96,17 +96,29 @@ pub fn main() -> anyhow::Result<()> {
     let device = candle_examples::device(args.cpu)?;
     println!("Using device: {:?}", device);
 
-    // Use F16 on Metal/CUDA for faster inference, F32 on CPU
-    let dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
-    println!("Using dtype: {:?}", dtype);
+    // CRITICAL: PyTorch uses BFloat16 for numerical stability
+    // F16 can overflow to NaN/Inf after ~5 layers, BFloat16 is stable
+    // Bug #8 fix: Use BFloat16 to match PyTorch exactly
+    let dtype = if args.cpu {
+        DType::F32  // CPU: Use F32 for best precision
+    } else {
+        DType::BF16  // GPU: Use BFloat16 like PyTorch (more stable than F16)
+    };
+    println!("Using dtype: {:?} (matches PyTorch BFloat16)", dtype);
 
     println!("Loading image: {:?}", args.image);
 
-    // Load raw image without normalization (processor will handle it)
-    // POINTS-Reader expects images at dynamic resolutions (multiples of 28)
-    // Using 448x448 which is 16*28, a good balance for OCR tasks
-    // IMPORTANT: Load as F32 first to avoid F16 quantization errors during preprocessing
-    let raw_image = candle_examples::load_image_and_resize(&args.image, 448, 448)?;
+    // Load raw image at original size (processor will handle smart resizing)
+    // BUG #13 FIX: DO NOT resize here - let Qwen2VLImageProcessor handle it
+    // The processor will maintain aspect ratio and ensure dimensions are multiples of 28
+    let img = image::ImageReader::open(&args.image)?
+        .decode()
+        .map_err(candle::Error::wrap)?
+        .to_rgb8();
+
+    let (width, height) = img.dimensions();
+    let data = img.into_raw();
+    let raw_image = candle::Tensor::from_vec(data, (height as usize, width as usize, 3), &candle::Device::Cpu)?.permute((2, 0, 1))?;
 
     println!("Raw image loaded: {:?} (values in [0-255] range)", raw_image.shape());
 
@@ -117,20 +129,37 @@ pub fn main() -> anyhow::Result<()> {
 
     // Process image: rescale, normalize, extract patches (in F32 for precision)
     println!("Processing image with Qwen2VL processor...");
-    let (pixel_values, grid_thw) = processor.process(&raw_image)?;
+    let (pixel_values_f32, grid_thw) = processor.process(&raw_image)?;
+
+    // BUG #10 DEBUG: Check pixel values before BFloat16 conversion
+    let pv_f32_min = pixel_values_f32.flatten_all()?.min(0)?.to_vec0::<f32>()?;
+    let pv_f32_max = pixel_values_f32.flatten_all()?.max(0)?.to_vec0::<f32>()?;
+    println!("\n   Preprocessed (F32): min={:.3}, max={:.3}", pv_f32_min, pv_f32_max);
 
     // Convert to target dtype and device AFTER preprocessing
-    let pixel_values = pixel_values.to_device(&device)?.to_dtype(dtype)?;
+    let pixel_values = pixel_values_f32.to_device(&device)?.to_dtype(dtype)?;
 
-    println!("✓ Image processed:");
+    // BUG #10 DEBUG: Check if BFloat16 conversion corrupts values
+    let pv_bf16_f32 = pixel_values.to_dtype(candle::DType::F32)?;
+    let pv_bf16_min = pv_bf16_f32.flatten_all()?.min(0)?.to_vec0::<f32>()?;
+    let pv_bf16_max = pv_bf16_f32.flatten_all()?.max(0)?.to_vec0::<f32>()?;
+    println!("   After BF16 conv: min={:.3}, max={:.3}", pv_bf16_min, pv_bf16_max);
+
+    println!("\n✓ Image processed:");
     println!("   Patches: {:?}", pixel_values.shape());
     println!("   Grid (t,h,w): {:?}", grid_thw);
 
     println!("Loading POINTS-Reader model from {} file(s)...", model_files.len());
 
+    // BUG #10 FIX: Load vision encoder with F32 to avoid extreme values
+    // Vision encoder has 32 transformer blocks - BFloat16 accumulates too much error
     let vb = unsafe {
         VarBuilder::from_mmaped_safetensors(&model_files, dtype, &device)?
     };
+
+    let vision_vb = unsafe {
+        VarBuilder::from_mmaped_safetensors(&model_files, DType::F32, &device)?
+    }.pp("vision_encoder");
 
     // Debug: Check if key tensors exist and have correct shapes
     println!("  Checking weight tensors...");
@@ -146,7 +175,9 @@ pub fn main() -> anyhow::Result<()> {
         println!("  ⚠ Vision projector LN not found!");
     }
 
-    let mut model = points_reader::points_reader(vb)?;
+    println!("  🔧 Bug #10 fix: Using F32 for vision encoder (32 blocks need precision)");
+
+    let mut model = points_reader::points_reader_with_f32_vision(vb, vision_vb)?;
     println!("✓ POINTS-Reader model loaded");
 
     // Build prompt with Qwen2-VL chat template
@@ -192,9 +223,15 @@ pub fn main() -> anyhow::Result<()> {
         base_prompt
     };
 
+    // CRITICAL: Must use one <|image_pad|> token per vision token after spatial merge!
+    // With grid_thw = (1, 32, 32) and 2x2 spatial merge, we get 32*32/4 = 256 vision tokens
+    let num_vision_tokens = (grid_thw.1 * grid_thw.2) / 4;
+    let image_pads = "<|image_pad|>".repeat(num_vision_tokens);
+
+    // BUG #21: Try without system message to reduce complexity
     let formatted_prompt = format!(
-        "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>{}<|im_end|>\n<|im_start|>assistant\n",
-        ocr_prompt
+        "<|im_start|>user\n<|vision_start|>{}<|vision_end|>{}<|im_end|>\n<|im_start|>assistant\n",
+        image_pads, ocr_prompt
     );
 
     println!("\nEncoding prompt with chat template...");
@@ -205,13 +242,15 @@ pub fn main() -> anyhow::Result<()> {
     println!("✓ Prompt encoded: {} tokens", prompt_tokens.len());
     println!("   Chat format: <|im_start|>user + <|vision_*|> + text + <|im_end|> + <|im_start|>assistant");
 
-    // Configure generation with exact HuggingFace recommended settings
+    // BUG #20 FIX: Match EXACT official POINTS-Reader generation config
+    // From https://huggingface.co/tencent/POINTS-Reader/blob/main/config.json:
+    // temperature: 1.0, top_k: 50, top_p: 1.0, do_sample: false, repetition_penalty: 1.0
     let gen_config = if args.greedy {
         points_reader::GenerationConfig {
             max_new_tokens: args.max_new_tokens,
-            temperature: 0.0,
+            temperature: 1.0,  // Official uses 1.0 (no scaling), NOT 0.0!
             top_p: 1.0,
-            top_k: 0,
+            top_k: 50,  // Official uses 50, not 0
             repetition_penalty: 1.0,
             do_sample: false,
         }

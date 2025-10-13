@@ -117,6 +117,14 @@ impl Qwen2VLImageProcessor {
         // IMPORTANT: Convert to F32 first to avoid integer division issues with U8 tensors
         let mut img = image.to_dtype(candle::DType::F32)?;
 
+        // BUG #13 FIX: Actually resize the image tensor if dimensions changed
+        if (resized_height, resized_width) != (height, width) {
+            // interpolate2d expects [N, C, H, W], so add batch dimension
+            img = img.unsqueeze(0)?; // [C, H, W] -> [1, C, H, W]
+            img = img.interpolate2d(resized_height, resized_width)?;
+            img = img.squeeze(0)?; // [1, C, H, W] -> [C, H, W]
+        }
+
         // Step 2: Rescale from [0, 255] to [0, 1] if needed
         if self.config.do_rescale {
             img = (img / 255.0)?;
